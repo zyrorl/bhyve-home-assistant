@@ -474,7 +474,7 @@ class TestFlowMeterDetection:
 
 
 class TestFlowRate:
-    """The flow rate sensor reports Orbit's last measured cycle."""
+    """The flow rate sensor reports Orbit's calibrated flow."""
 
     def make(self, zone: dict[str, Any]) -> BHyveZoneFlowRateSensor:
         """Create a flow rate sensor for a one-zone timer named after its zone."""
@@ -489,7 +489,7 @@ class TestFlowRate:
         )
 
     def test_reports_last_cycle(self) -> None:
-        """Value is the flow rate; the cycle and thresholds are attributes."""
+        """Value is the flow rate; calibration cycle and thresholds are attributes."""
         sensor = self.make(
             {
                 "station": 1,

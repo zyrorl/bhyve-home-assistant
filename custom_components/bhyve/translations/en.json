@@ -203,10 +203,10 @@
         "name": "{zone_name} water usage"
       },
       "flow_rate": {
-        "name": "Last flow rate"
+        "name": "Calibrated flow rate"
       },
       "zone_flow_rate": {
-        "name": "{zone_name} last flow rate"
+        "name": "{zone_name} calibrated flow rate"
       }
     }
   },

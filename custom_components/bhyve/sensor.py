@@ -696,10 +696,12 @@ class BHyveZoneWaterUsageSensor(BHyveCoordinatorEntity, SensorEntity, RestoreEnt
 
 class BHyveZoneFlowRateSensor(BHyveCoordinatorEntity, SensorEntity):
     """
-    A zone's flow rate, as Orbit measured it over its last watering cycle.
+    A zone's calibrated flow rate: Orbit's baseline for flow alerts.
 
-    Attributes carry that cycle's volume and run time, and the high and low
-    flow thresholds Orbit alerts on, when the timer reports them.
+    Orbit measures it in a flow calibration cycle and keeps it until the next
+    calibration; ordinary waterings do not change it (checked on an HT25G2).
+    Attributes carry the calibration cycle's volume and run time, and the
+    high and low flow thresholds Orbit alerts on, when the timer reports them.
     """
 
     entity_description: SensorEntityDescription
@@ -737,13 +739,13 @@ class BHyveZoneFlowRateSensor(BHyveCoordinatorEntity, SensorEntity):
 
     @property
     def native_value(self) -> float | None:
-        """Return the last measured flow rate, in gallons per minute."""
+        """Return the calibrated flow rate, in gallons per minute."""
         rate = self._flow_data().get("flow_rate_gpm")
         return float(rate) if isinstance(rate, int | float) else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Return the last cycle's volume and run time, and flow thresholds."""
+        """Return the calibration cycle's volume and run time, and thresholds."""
         flow = self._flow_data()
         return {
             key: flow[key]

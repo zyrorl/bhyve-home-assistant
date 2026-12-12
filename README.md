@@ -32,7 +32,7 @@ _Note_: The Wifi hub is required to provide the flood sensors with internet conn
 ## Supported Entities
 
 - `valve` for opening/closing individual zones on `sprinkler_timer` devices.
-- `sensor` for battery levels, zone watering history, zone water usage, zone flow rate, device next watering time, device run-mode state, flood-sensor temperature and flood-sensor signal strength.
+- `sensor` for battery levels, zone watering history, zone water usage, zone calibrated flow rate, device next watering time, device run-mode state, flood-sensor temperature and flood-sensor signal strength.
 - `switch` for enabling/disabling rain delays, toggling pre-configured programs and enabling/disabling per-zone smart watering.
 - `select` for the device run-mode (auto/off) on `sprinkler_timer` devices.
 - `binary_sensor` for flood detection, temperature alerts, sprinkler station faults and Wi-Fi bridge connectivity.
@@ -103,14 +103,14 @@ A **water usage** `sensor` entity is created for each zone on a `sprinkler_timer
 - A run B-hyve reports without a volume adds nothing until its volume shows up, and is then counted once. Runs are remembered for a week after they start.
 - If Home Assistant is down long enough for runs to drop out of B-hyve's history, those runs are not counted.
 
-### Zone Last Flow Rate sensor
+### Zone Calibrated Flow Rate sensor
 
-A **last flow rate** `sensor` entity is created for each zone on a `sprinkler_timer` device, enabled on the same zones as water usage. It reports the flow rate B-hyve measured over the zone's last watering cycle, in your unit system (gal/min or L/min). Not every timer has a flow meter.
+A **calibrated flow rate** `sensor` entity is created for each zone on a `sprinkler_timer` device, enabled on the same zones as water usage. It reports the flow rate B-hyve measured in the zone's flow calibration cycle, which is the baseline it uses for high- and low-flow alerts, in your unit system (gal/min or L/min). Ordinary waterings do not change it; the water used by each run is in the water usage sensor. Not every timer has a flow meter.
 
 | Attribute                 | Type    | Notes                                                    |
 | ------------------------- | ------- | -------------------------------------------------------- |
-| `cycle_volume_gal`        | `float` | Water used in the last cycle, in gallons.                |
-| `cycle_run_time_sec`      | `int`   | Length of the last cycle, in seconds.                    |
+| `cycle_volume_gal`        | `float` | Water used in the calibration cycle, in gallons.         |
+| `cycle_run_time_sec`      | `int`   | Length of the calibration cycle, in seconds.             |
 | `high_flow_threshold_gpm` | `float` | B-hyve's high-flow alert threshold, when it reports one. |
 | `low_flow_threshold_gpm`  | `float` | B-hyve's low-flow alert threshold, when it reports one.  |
 
