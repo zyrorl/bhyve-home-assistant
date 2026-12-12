@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Self
 
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
@@ -15,10 +16,12 @@ from homeassistant.const import (
     EntityCategory,
     UnitOfTemperature,
     UnitOfVolume,
+    UnitOfVolumeFlowRate,
 )
 from homeassistant.core import callback
 from homeassistant.helpers.icon import icon_for_battery_level
 from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
+from homeassistant.util import dt as dt_util
 
 from . import BHyveCoordinatorEntity
 from .const import (
@@ -29,7 +32,7 @@ from .const import (
 from .util import next_watering, orbit_time_to_local_time
 
 if TYPE_CHECKING:
-    from datetime import datetime
+    from collections.abc import Iterator
 
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
@@ -200,6 +203,55 @@ WATER_USAGE_DESCRIPTION = SensorEntityDescription(
     suggested_display_precision=1,
 )
 
+FLOW_RATE_DESCRIPTION = SensorEntityDescription(
+    key="flow_rate",
+    translation_key="flow_rate",
+    icon="mdi:water-pump",
+    device_class=SensorDeviceClass.VOLUME_FLOW_RATE,
+    state_class=SensorStateClass.MEASUREMENT,
+    native_unit_of_measurement=UnitOfVolumeFlowRate.GALLONS_PER_MINUTE,
+    suggested_display_precision=2,
+)
+
+ATTR_CYCLE_RUN_TIME_SEC = "cycle_run_time_sec"
+ATTR_CYCLE_VOLUME_GAL = "cycle_volume_gal"
+ATTR_HIGH_FLOW_THRESHOLD_GPM = "high_flow_threshold_gpm"
+ATTR_LOW_FLOW_THRESHOLD_GPM = "low_flow_threshold_gpm"
+
+
+def zone_irrigations(
+    coordinator_data: dict | None, device_id: str, zone_id: Any
+) -> Iterator[dict]:
+    """Yield the watering history entries for one zone of a device."""
+    history = (
+        (coordinator_data or {})
+        .get("devices", {})
+        .get(device_id, {})
+        .get("history", [])
+    )
+    for history_item in history:
+        for irrigation in history_item.get(ATTR_IRRIGATION, []):
+            if irrigation.get("station") == zone_id:
+                yield irrigation
+
+
+def zone_measures_flow(coordinator_data: dict | None, device: dict, zone: dict) -> bool:
+    """
+    Return True when a zone shows signs of a flow meter.
+
+    Orbit reports flow for some timers only. A zone with a flow_data block
+    (even all zeros, before its first metered run), or a run in its history
+    with a volume, has one. Timers without a meter send no flow_data.
+    """
+    if isinstance(zone.get("flow_data"), dict):
+        return True
+    return any(
+        isinstance(irrigation.get("water_volume_gal"), int | float)
+        for irrigation in zone_irrigations(
+            coordinator_data, device.get("id", ""), zone.get("station")
+        )
+    )
+
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
@@ -257,9 +309,21 @@ async def async_setup_entry(
                         ),
                     )
                 )
-                sensors.append(
-                    BHyveZoneWaterUsageSensor(
-                        coordinator, device, zone, zone_name, WATER_USAGE_DESCRIPTION
+                # Water usage and flow rate only mean something on a zone with
+                # a flow meter. Elsewhere they are created disabled, so they do
+                # not show up as a water source in the Energy dashboard.
+                has_flow = zone_measures_flow(coordinator.data, device, zone)
+                sensors.extend(
+                    sensor_class(
+                        coordinator,
+                        device,
+                        zone,
+                        zone_name,
+                        replace(description, entity_registry_enabled_default=has_flow),
+                    )
+                    for sensor_class, description in (
+                        (BHyveZoneWaterUsageSensor, WATER_USAGE_DESCRIPTION),
+                        (BHyveZoneFlowRateSensor, FLOW_RATE_DESCRIPTION),
                     )
                 )
 
@@ -453,25 +517,29 @@ class BHyveZoneHistorySensor(BHyveCoordinatorEntity, SensorEntity):
         """
         latest: dict | None = None
         latest_start: str | None = None
-        for history_item in self._get_device_history():
-            for irrigation in history_item.get(ATTR_IRRIGATION, []):
-                if irrigation.get("station") != self._zone_id:
-                    continue
-                start_time = irrigation.get(ATTR_START_TIME)
-                if not start_time:
-                    continue
-                if latest_start is None or start_time > latest_start:
-                    latest_start = start_time
-                    latest = irrigation
+        for irrigation in zone_irrigations(
+            self.coordinator.data, self._device_id, self._zone_id
+        ):
+            start_time = irrigation.get(ATTR_START_TIME)
+            if not start_time:
+                continue
+            if latest_start is None or start_time > latest_start:
+                latest_start = start_time
+                latest = irrigation
         return latest
 
-    def _get_device_history(self) -> list:
-        """Get device history from coordinator."""
-        return (
-            self.coordinator.data.get("devices", {})
-            .get(self._device_id, {})
-            .get("history", [])
-        )
+
+# Runs are remembered this long after they start, so a run whose volume is
+# reported or grows late is still counted once, even if it drops out of the
+# history page Orbit returns in the meantime.
+WATER_USAGE_RETAIN = timedelta(days=7)
+
+
+def _parse_start(value: Any) -> datetime | None:
+    parsed = dt_util.parse_datetime(value) if isinstance(value, str) else None
+    if parsed is None or parsed.tzinfo is None:
+        return None
+    return dt_util.as_utc(parsed)
 
 
 @dataclass
@@ -479,34 +547,51 @@ class WaterUsageStoredData(ExtraStoredData):
     """What a water usage sensor needs to keep counting across restarts."""
 
     total: float = 0.0
-    # Latest run start_time counted. Older runs not in `counted` are ignored,
-    # so a run is never counted twice once it leaves Orbit's history window.
-    watermark: str | None = None
-    # Volume counted so far for each run still in the history window, so a
-    # run whose volume grows after it was first seen adds only the difference.
-    counted: dict[str, float] = field(default_factory=dict)
+    # Latest run start counted. Older runs not in `counted` are ignored, so a
+    # run is never counted twice once it is forgotten.
+    watermark: datetime | None = None
+    # Volume counted so far for each recent run (by UTC start), so a run
+    # whose volume grows after it was first seen adds only the difference.
+    counted: dict[datetime, float] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         """Return a dict representation of the stored data."""
         return {
             "total": self.total,
-            "watermark": self.watermark,
-            "counted": dict(self.counted),
+            "watermark": self.watermark.isoformat() if self.watermark else None,
+            "counted": {k.isoformat(): v for k, v in self.counted.items()},
         }
 
     @classmethod
     def from_dict(cls, restored: dict[str, Any]) -> Self | None:
         """Initialize stored data from a dict, or None if it is unusable."""
         try:
+            watermark = restored.get("watermark")
+            parsed_watermark = _parse_start(watermark)
+            if watermark is not None and parsed_watermark is None:
+                return None
+            counted: dict[datetime, float] = {}
+            for key, volume in (restored.get("counted") or {}).items():
+                start = _parse_start(key)
+                if start is None:
+                    return None
+                counted[start] = float(volume)
             return cls(
                 total=float(restored["total"]),
-                watermark=restored.get("watermark"),
-                counted={
-                    str(k): float(v) for k, v in restored.get("counted", {}).items()
-                },
+                watermark=parsed_watermark,
+                counted=counted,
             )
-        except (KeyError, TypeError, ValueError):
+        except (AttributeError, KeyError, TypeError, ValueError):
             return None
+
+
+def _zone_sensor_name(
+    description: SensorEntityDescription, device: BHyveDevice, zone_name: str
+) -> SensorEntityDescription:
+    """Name a per-zone sensor after its zone, unless it is the device's only one."""
+    if zone_name == device.get("name"):
+        return description
+    return replace(description, translation_key=f"zone_{description.key}")
 
 
 class BHyveZoneWaterUsageSensor(BHyveCoordinatorEntity, SensorEntity, RestoreEntity):
@@ -515,7 +600,7 @@ class BHyveZoneWaterUsageSensor(BHyveCoordinatorEntity, SensorEntity, RestoreEnt
 
     Orbit only reports per-run volumes for a short window of recent watering
     events, so the running total is kept here and restored across restarts.
-    Each run is counted once, keyed by its start_time.
+    Each run is counted once, keyed by its start time.
     """
 
     entity_description: SensorEntityDescription
@@ -530,11 +615,7 @@ class BHyveZoneWaterUsageSensor(BHyveCoordinatorEntity, SensorEntity, RestoreEnt
         description: SensorEntityDescription,
     ) -> None:
         """Initialize the sensor."""
-        self.entity_description = description
-        if zone_name == device.get("name"):
-            self._attr_name = "Water usage"
-        else:
-            self._attr_name = f"{zone_name} water usage"
+        self.entity_description = _zone_sensor_name(description, device, zone_name)
         self._attr_translation_placeholders = {"zone_name": zone_name}
         super().__init__(coordinator, device)
 
@@ -569,23 +650,23 @@ class BHyveZoneWaterUsageSensor(BHyveCoordinatorEntity, SensorEntity, RestoreEnt
         self._count_new_runs()
         super()._handle_coordinator_update()
 
-    def _zone_runs(self) -> dict[str, float]:
-        """Return this zone's runs in the history window: start_time -> gallons."""
-        history = (
-            self.coordinator.data.get("devices", {})
-            .get(self._device_id, {})
-            .get("history", [])
-        )
-        runs: dict[str, float] = {}
-        for history_item in history:
-            for irrigation in history_item.get("irrigation", []):
-                if irrigation.get("station") != self._zone_id:
-                    continue
-                start_time = irrigation.get("start_time")
-                volume = irrigation.get("water_volume_gal")
-                if not start_time or not isinstance(volume, int | float):
-                    continue
-                runs[start_time] = float(volume)
+    def _zone_runs(self) -> dict[datetime, float]:
+        """
+        Return this zone's runs in the history window: UTC start -> gallons.
+
+        A run with no volume yet counts as 0, so it is remembered and its
+        volume is picked up when Orbit reports it.
+        """
+        runs: dict[datetime, float] = {}
+        for irrigation in zone_irrigations(
+            self.coordinator.data, self._device_id, self._zone_id
+        ):
+            start = _parse_start(irrigation.get(ATTR_START_TIME))
+            if start is None:
+                continue
+            volume = irrigation.get("water_volume_gal")
+            volume = float(volume) if isinstance(volume, int | float) else 0.0
+            runs[start] = max(volume, runs.get(start, 0.0))
         return runs
 
     def _count_new_runs(self) -> None:
@@ -596,17 +677,81 @@ class BHyveZoneWaterUsageSensor(BHyveCoordinatorEntity, SensorEntity, RestoreEnt
             return
 
         usage = self._usage
-        for start_time, volume in runs.items():
-            already = usage.counted.get(start_time)
+        for start, volume in runs.items():
+            already = usage.counted.get(start)
             if already is not None:
                 if volume > already:
                     usage.total += volume - already
-                    usage.counted[start_time] = volume
-            elif usage.watermark is None or start_time > usage.watermark:
+                    usage.counted[start] = volume
+            elif usage.watermark is None or start > usage.watermark:
                 usage.total += volume
-                usage.counted[start_time] = volume
+                usage.counted[start] = volume
 
-        usage.watermark = max([*runs, *filter(None, [usage.watermark])])
-        # Forget runs that have left Orbit's window; the watermark covers them.
-        oldest = min(runs)
-        usage.counted = {k: v for k, v in usage.counted.items() if k >= oldest}
+        latest = max(runs)
+        if usage.watermark is None or latest > usage.watermark:
+            usage.watermark = latest
+        cutoff = dt_util.utcnow() - WATER_USAGE_RETAIN
+        usage.counted = {k: v for k, v in usage.counted.items() if k >= cutoff}
+
+
+class BHyveZoneFlowRateSensor(BHyveCoordinatorEntity, SensorEntity):
+    """
+    A zone's flow rate, as Orbit measured it over its last watering cycle.
+
+    Attributes carry that cycle's volume and run time, and the high and low
+    flow thresholds Orbit alerts on, when the timer reports them.
+    """
+
+    entity_description: SensorEntityDescription
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: BHyveDataUpdateCoordinator,
+        device: BHyveDevice,
+        zone: dict,
+        zone_name: str,
+        description: SensorEntityDescription,
+    ) -> None:
+        """Initialize the sensor."""
+        self.entity_description = _zone_sensor_name(description, device, zone_name)
+        self._attr_translation_placeholders = {"zone_name": zone_name}
+        super().__init__(coordinator, device)
+
+        self._zone_id = zone.get("station")
+        self._attr_unique_id = (
+            f"{self._mac_address}:{self._device_id}:{self._zone_id}:flow_rate"
+        )
+
+    def _flow_data(self) -> dict[str, Any]:
+        zone = next(
+            (
+                z
+                for z in self.device_data.get("zones", [])
+                if z.get("station") == self._zone_id
+            ),
+            {},
+        )
+        flow = zone.get("flow_data")
+        return flow if isinstance(flow, dict) else {}
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the last measured flow rate, in gallons per minute."""
+        rate = self._flow_data().get("flow_rate_gpm")
+        return float(rate) if isinstance(rate, int | float) else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the last cycle's volume and run time, and flow thresholds."""
+        flow = self._flow_data()
+        return {
+            key: flow[key]
+            for key in (
+                ATTR_CYCLE_VOLUME_GAL,
+                ATTR_CYCLE_RUN_TIME_SEC,
+                ATTR_HIGH_FLOW_THRESHOLD_GPM,
+                ATTR_LOW_FLOW_THRESHOLD_GPM,
+            )
+            if isinstance(flow.get(key), int | float)
+        }

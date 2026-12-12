@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import MagicMock, patch
 
@@ -11,7 +12,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME, UnitOfVolume
 from homeassistant.core import State
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
-from pytest_homeassistant_custom_component.common import (
+from pytest_homeassistant.common import (
     MockConfigEntry,
     mock_restore_cache_with_extra_data,
 )
@@ -19,9 +20,12 @@ from pytest_homeassistant_custom_component.common import (
 from custom_components.bhyve.const import CONF_DEVICES, DOMAIN
 from custom_components.bhyve.coordinator import BHyveDataUpdateCoordinator
 from custom_components.bhyve.sensor import (
+    FLOW_RATE_DESCRIPTION,
     WATER_USAGE_DESCRIPTION,
+    BHyveZoneFlowRateSensor,
     BHyveZoneWaterUsageSensor,
     WaterUsageStoredData,
+    zone_measures_flow,
 )
 
 if TYPE_CHECKING:
@@ -29,6 +33,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from homeassistant.core import HomeAssistant
+
+# Runs are remembered for a week after they start; keep the test runs recent.
+pytestmark = pytest.mark.freeze_time("2026-10-05T00:00:00+00:00")
 
 DEVICE_ID = "sprinkler-1"
 MAC = "4467552a366e"
@@ -77,6 +84,11 @@ def make_sensor(
         coordinator, DEVICE, DEVICE["zones"][0], "Front Yard", WATER_USAGE_DESCRIPTION
     )
     return sensor, coordinator
+
+
+def utc(day: int, hour: int = 6, minute: int = 0) -> datetime:
+    """Return a UTC time in October 2026."""
+    return datetime(2026, 10, day, hour, minute, tzinfo=UTC)
 
 
 def poll(coordinator: MagicMock, events: list[dict[str, Any]]) -> None:
@@ -156,7 +168,7 @@ class TestCounting:
         assert sensor.native_value == 8.0
 
     def test_window_slides_without_recounting(self) -> None:
-        """Runs leaving the window are forgotten; returning ones are ignored."""
+        """A run that leaves the window and returns is not counted again."""
         old, mid, new = (
             run("2026-10-01T06:00:00.000Z", 1),
             run("2026-10-02T06:00:00.000Z", 2),
@@ -168,12 +180,54 @@ class TestCounting:
         poll(coordinator, history(mid, new))
         sensor._count_new_runs()
         assert sensor.native_value == 7.0
-        assert "2026-10-01T06:00:00.000Z" not in sensor._usage.counted
 
-        # A page that briefly includes the old run again does not recount it.
         poll(coordinator, history(old, mid, new))
         sensor._count_new_runs()
         assert sensor.native_value == 7.0
+
+    def test_run_missed_by_one_poll_still_counts_its_growth(self) -> None:
+        """A run absent from one page is remembered, so later growth is added."""
+        a, b = run("2026-10-01T06:00:00.000Z", 2), run("2026-10-02T06:00:00.000Z", 3)
+        sensor, coordinator = make_sensor(history(a, b))
+        sensor._count_new_runs()
+
+        poll(coordinator, history(b))
+        sensor._count_new_runs()
+        poll(coordinator, history(run("2026-10-01T06:00:00.000Z", 6), b))
+        sensor._count_new_runs()
+
+        assert sensor.native_value == 9.0
+
+    def test_runs_are_forgotten_a_week_after_they_start(self) -> None:
+        """Only recent runs are kept in the stored state."""
+        sensor, _ = make_sensor(
+            history(
+                run("2026-09-20T06:00:00.000Z", 1),
+                run("2026-10-03T06:00:00.000Z", 2),
+            )
+        )
+        sensor._count_new_runs()
+
+        assert sensor.native_value == 3.0
+        assert list(sensor._usage.counted) == [utc(3)]
+
+    def test_start_time_formats_are_the_same_run(self) -> None:
+        """Different spellings of one start time are one run, ordered by time."""
+        sensor, coordinator = make_sensor(history(run("2026-10-02T06:00:00.000Z", 3)))
+        sensor._count_new_runs()
+
+        poll(
+            coordinator,
+            history(
+                run("2026-10-02T06:00:00Z", 3),
+                run("2026-10-02T16:00:00+10:00", 3),
+                # 07:00+02:00 is 05:00Z: older than the watermark, so not new
+                run("2026-10-02T07:00:00+02:00", 50),
+            ),
+        )
+        sensor._count_new_runs()
+
+        assert sensor.native_value == 3.0
 
     def test_failed_history_fetch_keeps_total(self) -> None:
         """Empty history (a failed fetch) neither resets nor forgets runs."""
@@ -187,6 +241,27 @@ class TestCounting:
         poll(coordinator, history(run("2026-10-01T06:00:00.000Z", 5)))
         sensor._count_new_runs()
         assert sensor.native_value == 5.0
+
+    def test_run_without_volume_counts_when_it_reports_one(self) -> None:
+        """A run with no volume yet is still counted once it reports one."""
+        sensor, coordinator = make_sensor(
+            history(
+                run("2026-10-01T06:00:00.000Z", None),
+                run("2026-10-01T06:30:00.000Z", 3),
+            )
+        )
+        sensor._count_new_runs()
+        assert sensor.native_value == 3.0
+
+        poll(
+            coordinator,
+            history(
+                run("2026-10-01T06:00:00.000Z", 5),
+                run("2026-10-01T06:30:00.000Z", 3),
+            ),
+        )
+        sensor._count_new_runs()
+        assert sensor.native_value == 8.0
 
     def test_runs_without_volume_are_skipped(self) -> None:
         """Runs with no reported volume add nothing until they report one."""
@@ -206,17 +281,41 @@ class TestStoredData:
 
     def test_round_trip(self) -> None:
         """as_dict and from_dict are inverses."""
-        data = WaterUsageStoredData(
-            total=12.5,
-            watermark="2026-10-02T06:00:00.000Z",
-            counted={"2026-10-02T06:00:00.000Z": 2.5},
-        )
+        data = WaterUsageStoredData(total=12.5, watermark=utc(2), counted={utc(2): 2.5})
 
         assert WaterUsageStoredData.from_dict(data.as_dict()) == data
 
+    def test_reads_raw_orbit_timestamps(self) -> None:
+        """Data stored with Orbit's own timestamp strings is still read."""
+        restored = WaterUsageStoredData.from_dict(
+            {
+                "total": 4,
+                "watermark": "2026-10-02T06:00:00.000Z",
+                "counted": {"2026-10-02T06:00:00.000Z": 4},
+            }
+        )
+        assert restored == WaterUsageStoredData(4.0, utc(2), {utc(2): 4.0})
+
     @pytest.mark.parametrize(
         "stored",
-        [{}, {"total": "lots"}, {"total": 1, "counted": {"a": None}}],
+        [
+            {},
+            {"total": "lots"},
+            {"total": 1, "counted": {"a": None}},
+            {"total": 1, "counted": {"2026-10-02T06:00:00Z": None}},
+            {"total": 1, "counted": [["2026-10-02T06:00:00Z", 1]]},
+            {"total": 1, "watermark": 5},
+            {"total": 1, "watermark": "not a time"},
+        ],
+        ids=[
+            "empty",
+            "total",
+            "bad_key",
+            "bad_volume",
+            "counted_list",
+            "watermark_number",
+            "watermark_text",
+        ],
     )
     def test_unusable_data_is_rejected(self, stored: dict[str, Any]) -> None:
         """Corrupt stored data is ignored rather than raising."""
@@ -286,9 +385,7 @@ async def test_restart_continues_from_restored_total(hass: HomeAssistant) -> Non
             (
                 State(entity_id, "120.0"),
                 WaterUsageStoredData(
-                    total=120.0,
-                    watermark="2026-10-02T06:00:00.000Z",
-                    counted={"2026-10-02T06:00:00.000Z": 4.0},
+                    total=120.0, watermark=utc(2), counted={utc(2): 4.0}
                 ).as_dict(),
             )
         ],
@@ -319,3 +416,104 @@ async def test_metric_users_see_litres(hass: HomeAssistant) -> None:
     state = hass.states.get(entity_id)
     assert state.attributes["unit_of_measurement"] == UnitOfVolume.LITERS
     assert float(state.state) == pytest.approx(37.9, abs=0.1)
+
+
+class TestFlowMeterDetection:
+    """Usage and flow sensors are enabled only where the zone measures flow."""
+
+    @pytest.mark.parametrize(
+        ("zone", "events", "expected"),
+        [
+            ({"station": 1, "flow_data": {"flow_rate_gpm": 2.1}}, [], True),
+            ({"station": 1}, history(run("2026-10-02T06:00:00Z", 3)), True),
+            ({"station": 1, "flow_data": {"flow_rate_gpm": 0}}, [], True),
+            ({"station": 1, "flow_data": None}, [], False),
+            ({"station": 1}, history(run("2026-10-02T06:00:00Z", None)), False),
+            ({"station": 1}, history(run("2026-10-02T06:00:00Z", 3, station=2)), False),
+        ],
+        ids=[
+            "flow_rate",
+            "volume",
+            "zero_flow",
+            "null_flow",
+            "no_volume",
+            "other_zone",
+        ],
+    )
+    def test_detection(
+        self, zone: dict[str, Any], events: list[dict[str, Any]], *, expected: bool
+    ) -> None:
+        """A measured flow rate or a run with a volume means a flow meter."""
+        data = {"devices": {DEVICE_ID: {"device": DEVICE, "history": events}}}
+        assert zone_measures_flow(data, DEVICE, zone) is expected
+
+    @pytest.mark.usefixtures("enable_custom_integrations")
+    async def test_zone_without_flow_meter_gets_disabled_sensors(
+        self, hass: HomeAssistant
+    ) -> None:
+        """Only Front Yard has run volumes, so Back Yard's sensors start disabled."""
+        FakeClient.events = history(run("2026-10-02T06:00:00.000Z", 10.0))
+
+        await setup_integration(hass)
+
+        registry = er.async_get(hass)
+        for suffix, enabled in (("1:water_usage", True), ("2:water_usage", False)):
+            entity_id = registry.async_get_entity_id(
+                "sensor", DOMAIN, f"{MAC}:{DEVICE_ID}:{suffix}"
+            )
+            entry = registry.async_get(entity_id)
+            assert entry is not None
+            assert (entry.disabled_by is None) is enabled
+            if enabled:
+                # Named from the translation, not a hard-coded English name.
+                assert entry.translation_key == "zone_water_usage"
+                assert entry.original_name == "Front Yard water usage"
+                assert hass.states.get(entity_id).name == (
+                    "Garden Timer Front Yard water usage"
+                )
+
+
+class TestFlowRate:
+    """The flow rate sensor reports Orbit's last measured cycle."""
+
+    def make(self, zone: dict[str, Any]) -> BHyveZoneFlowRateSensor:
+        """Create a flow rate sensor for a one-zone timer named after its zone."""
+        device = {**DEVICE, "name": "Front Yard", "zones": [zone]}
+        coordinator = MagicMock(spec=BHyveDataUpdateCoordinator)
+        coordinator.data = {
+            "devices": {DEVICE_ID: {"device": device, "history": []}},
+            "programs": {},
+        }
+        return BHyveZoneFlowRateSensor(
+            coordinator, device, zone, "Front Yard", FLOW_RATE_DESCRIPTION
+        )
+
+    def test_reports_last_cycle(self) -> None:
+        """Value is the flow rate; the cycle and thresholds are attributes."""
+        sensor = self.make(
+            {
+                "station": 1,
+                "flow_data": {
+                    "cycle_run_time_sec": 25,
+                    "flow_rate_gpm": 2.08715,
+                    "cycle_volume_gal": 0.614665,
+                    "high_flow_threshold_gpm": 2.4,
+                    "low_flow_threshold_gpm": 1.77,
+                },
+            }
+        )
+
+        assert sensor.native_value == 2.08715
+        assert sensor.extra_state_attributes == {
+            "cycle_volume_gal": 0.614665,
+            "cycle_run_time_sec": 25,
+            "high_flow_threshold_gpm": 2.4,
+            "low_flow_threshold_gpm": 1.77,
+        }
+        assert sensor.entity_description.translation_key == "flow_rate"
+
+    def test_no_flow_data(self) -> None:
+        """A zone without flow data has no value and no attributes."""
+        sensor = self.make({"station": 1})
+        assert sensor.native_value is None
+        assert sensor.extra_state_attributes == {}

@@ -213,7 +213,16 @@
         "name": "Signal strength"
       },
       "water_usage": {
+        "name": "Water usage"
+      },
+      "zone_water_usage": {
         "name": "{zone_name} water usage"
+      },
+      "flow_rate": {
+        "name": "Last flow rate"
+      },
+      "zone_flow_rate": {
+        "name": "{zone_name} last flow rate"
       }
     },
     "switch": {

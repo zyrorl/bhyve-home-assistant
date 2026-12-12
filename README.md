@@ -32,7 +32,7 @@ _Note_: The Wifi hub is required to provide the flood sensors with internet conn
 ## Supported Entities
 
 - `valve` for opening/closing individual zones on `sprinkler_timer` devices.
-- `sensor` for battery levels, zone watering history, zone water usage, device next watering time, device run-mode state, flood-sensor temperature and flood-sensor signal strength.
+- `sensor` for battery levels, zone watering history, zone water usage, zone flow rate, device next watering time, device run-mode state, flood-sensor temperature and flood-sensor signal strength.
 - `switch` for enabling/disabling rain delays, toggling pre-configured programs and enabling/disabling per-zone smart watering.
 - `select` for the device run-mode (auto/off) on `sprinkler_timer` devices.
 - `binary_sensor` for flood detection, temperature alerts, sprinkler station faults and Wi-Fi bridge connectivity.
@@ -96,15 +96,27 @@ The following attributes are set on zone history sensor entities:
 
 ### Zone Water Usage sensor
 
-A **water usage** `sensor` entity is created for each zone on a `sprinkler_timer` device. It reports the total water the zone has used, as measured by the timer's flow meter, so it can be added to the Energy dashboard as an individual water device (Settings > Dashboards > Energy > Water consumption).
+A **water usage** `sensor` entity is created for each zone on a `sprinkler_timer` device. It is enabled on zones that show a flow meter (B-hyve reports flow data for the zone, or a watering run with a volume) and created disabled elsewhere, so a timer without one does not appear as a water source. It reports the total water the zone has used, as measured by the timer's flow meter, so it can be added to the Energy dashboard as an individual water device (Settings > Dashboards > Energy > Water consumption).
 
 - The total only grows: each watering run's volume is added once, when it appears in the B-hyve watering history. Home Assistant shows it in your unit system (gallons or litres).
 - B-hyve only reports the last few watering events, so the integration keeps the running total itself and restores it after a restart. Runs that happen while Home Assistant is stopped are counted on startup if they are still in that history.
-- Runs that B-hyve reports without a volume add nothing.
+- A run B-hyve reports without a volume adds nothing until its volume shows up, and is then counted once. Runs are remembered for a week after they start.
+- If Home Assistant is down long enough for runs to drop out of B-hyve's history, those runs are not counted.
+
+### Zone Last Flow Rate sensor
+
+A **last flow rate** `sensor` entity is created for each zone on a `sprinkler_timer` device, enabled on the same zones as water usage. It reports the flow rate B-hyve measured over the zone's last watering cycle, in your unit system (gal/min or L/min). Not every timer has a flow meter.
+
+| Attribute                 | Type    | Notes                                                    |
+| ------------------------- | ------- | -------------------------------------------------------- |
+| `cycle_volume_gal`        | `float` | Water used in the last cycle, in gallons.                |
+| `cycle_run_time_sec`      | `int`   | Length of the last cycle, in seconds.                    |
+| `high_flow_threshold_gpm` | `float` | B-hyve's high-flow alert threshold, when it reports one. |
+| `low_flow_threshold_gpm`  | `float` | B-hyve's low-flow alert threshold, when it reports one.  |
 
 ### Device Next Watering sensor
 
-A **next watering** `sensor` entity is created for each `sprinkler_timer` device. This reports the next scheduled watering time as a timestamp, allowing relative-time rendering ("in 14 hours"), long-term statistics, and direct use in automations and dashboard cards.
+A **next watering** `sensor` entity is created for each `sprinkler_timer` device. This reports the next scheduled watering time as a timestamp (worked out from the timer's programs when B-hyve's own value is missing or out of date, as on Gen 2 timers), allowing relative-time rendering ("in 14 hours"), long-term statistics, and direct use in automations and dashboard cards.
 
 The existing `next_start_time` valve attribute is preserved for backward compatibility.
 
